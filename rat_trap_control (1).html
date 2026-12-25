@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rat trap control</title>
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#f4f1ec,#16191d);--card:light-dark(#ffffff,#22272d);--ink:light-dark(#15181c,#eef0f2);--mute:light-dark(#5e646b,#a3aab2);--line:light-dark(#dcd7cf,#363c44);--stop:#c62828;--go:#00796b;--warn:#b26a00}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{max-width:560px;margin:0 auto;padding:18px 16px 40px}
+h1{font-size:26px;margin:4px 0 2px}
+.sub{color:var(--mute);margin:0 0 16px;font-size:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px;margin-bottom:14px}
+.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+.tile{border:1px solid var(--line);border-radius:10px;padding:10px 12px}
+.tile b{display:block;font-size:20px;line-height:1.2}
+.tile span{color:var(--mute);font-size:13px}
+.ok{color:var(--go)}.bad{color:var(--stop)}.amber{color:var(--warn)}
+button{font:inherit;font-weight:600;border:0;border-radius:12px;min-height:52px;padding:0 14px;cursor:pointer;width:100%;color:#fff;background:#4b535c}
+button:focus-visible{outline:3px solid #3b82f6;outline-offset:2px}
+button:disabled{opacity:.45;cursor:default}
+#modeBtn{font-size:20px;min-height:64px}
+.row{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;margin-top:10px}
+.stop{background:var(--stop)}.go{background:var(--go)}
+label{display:block;font-size:14px;color:var(--mute);margin:8px 0 4px}
+input{font:16px system-ui,sans-serif;width:100%;padding:11px 12px;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--ink)}
+#log{font:13px ui-monospace,Menlo,Consolas,monospace;max-height:220px;overflow:auto;white-space:pre-wrap;color:var(--mute)}
+details summary{cursor:pointer;font-weight:600}
+.conn{font-size:14px;margin:0 0 12px}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<main>
+<h1>Rat trap</h1>
+<p class="sub">Live status and controls over HiveMQ</p>
+<p class="conn" id="conn">Not connected</p>
+
+<section class="card">
+  <div class="grid">
+    <div class="tile"><span>Trap</span><b id="avail">-</b></div>
+    <div class="tile"><span>Mode</span><b id="mode">-</b></div>
+    <div class="tile"><span>Status</span><b id="status">-</b></div>
+    <div class="tile"><span>Caught</span><b id="count">-</b></div>
+  </div>
+  <p class="sub" style="margin:10px 0 0">Last event: <span id="event">-</span></p>
+</section>
+
+<section class="card">
+  <button id="modeBtn" disabled>-</button>
+  <div class="row">
+    <button id="trapBtn" disabled>Reset trap</button>
+    <button id="resetBtn" disabled>Reset count</button>
+  </div>
+  <p class="sub" style="margin:10px 0 0">Stop keeps the door exactly where it is and pauses the trap until you press Resume. Reset trap lifts the door and arms the trap (anything inside the entry chamber can walk out).</p>
+</section>
+
+<section class="card">
+  <details id="setup">
+    <summary>HiveMQ connection</summary>
+    <form id="form">
+      <label for="host">Cluster host</label>
+      <input id="host" value="54eba362d5e3433a895b60865f18f8d6.s1.eu.hivemq.cloud" autocomplete="off">
+      <label for="user">Username</label>
+      <input id="user" autocomplete="username">
+      <label for="pass">Password</label>
+      <input id="pass" type="password" autocomplete="current-password">
+      <label style="display:flex;gap:8px;align-items:center;color:var(--ink)"><input id="remember" type="checkbox" style="width:auto"> Remember on this device</label>
+      <div class="row" style="grid-template-columns:1fr"><button class="go" type="submit">Connect</button></div>
+    </form>
+  </details>
+</section>
+
+<section class="card">
+  <details>
+    <summary>Message log</summary>
+    <div id="log"></div>
+  </details>
+</section>
+</main>
+
+<script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js"></script>
+<script>
+{
+const $ = id => document.getElementById(id);
+const KEY = 'rattrap-hivemq';
+let client = null, mode = null;
+
+function log(t){ const d=new Date().toLocaleTimeString(); $('log').textContent = d+'  '+t+'\n'+$('log').textContent.slice(0,6000); }
+function setConn(t,cls){ $('conn').textContent=t; $('conn').className='conn '+(cls||''); }
+function buttons(on){ ['modeBtn','resetBtn','trapBtn'].forEach(i=>$(i).disabled=!on); }
+
+function showMode(){
+  const b=$('modeBtn');
+  $('mode').textContent = mode || '-';
+  $('mode').className = mode==='STOPPED' ? 'bad' : (mode==='AUTO' ? 'ok' : '');
+  if (mode==='STOPPED'){ b.textContent='Resume'; b.className='go'; }
+  else { b.textContent='Stop'; b.className='stop'; }
+}
+
+function send(cmd){
+  if(!client || !client.connected){ setConn('Not connected','bad'); return; }
+  client.publish('rattrap/cmd', cmd, {qos:1, retain:false});
+  log('sent '+cmd);
+}
+
+function connect(host,user,pass){
+  if(client){ try{client.end(true);}catch(e){} }
+  setConn('Connecting...','amber');
+  client = mqtt.connect('wss://'+host+':8884/mqtt', {
+    username:user, password:pass, clean:true, reconnectPeriod:4000,
+    clientId:'rattrap-web-'+Math.random().toString(16).slice(2,8)
+  });
+  client.on('connect', ()=>{
+    setConn('Connected to HiveMQ','ok'); buttons(true); $('setup').open=false;
+    client.subscribe('rattrap/#', {qos:1});
+  });
+  client.on('reconnect', ()=>setConn('Reconnecting...','amber'));
+  client.on('close', ()=>{ setConn('Disconnected','bad'); buttons(false); });
+  client.on('error', e=>{ setConn('Error: '+(e && e.message || e),'bad'); log('error '+(e && e.message || e)); });
+  client.on('message', (topic,msg)=>{
+    const v = msg.toString();
+    log(topic+' = '+v);
+    if (topic==='rattrap/availability'){ $('avail').textContent=v||'-'; $('avail').className = v==='ONLINE'?'ok':'bad'; }
+    else if (topic==='rattrap/mode'){ mode=v; showMode(); }
+    else if (topic==='rattrap/status'){ $('status').textContent=v||'-'; $('status').className = (v==='CAUGHT'||v==='STUCK')?'amber':(v==='ARMED'?'ok':''); }
+    else if (topic==='rattrap/count'){ $('count').textContent=v||'0'; }
+    else if (topic==='rattrap/event'){ $('event').textContent=v; }
+  });
+}
+
+$('modeBtn').addEventListener('click', ()=> send(mode==='STOPPED' ? 'RESUME' : 'STOP'));
+// two-tap buttons so nothing happens by accident
+function twoTap(id, label, cmd){
+  let armed = 0;
+  $(id).addEventListener('click', ()=>{
+    const b=$(id);
+    if (Date.now()-armed < 4000){ send(cmd); b.textContent=label; armed=0; return; }
+    armed=Date.now(); b.textContent='Tap again to confirm';
+    setTimeout(()=>{ if(Date.now()-armed>=4000) b.textContent=label; },4100);
+  });
+}
+twoTap('resetBtn','Reset count','RESETCOUNT');
+twoTap('trapBtn','Reset trap','RESETTRAP');
+
+$('form').addEventListener('submit', e=>{
+  e.preventDefault();
+  const host=$('host').value.trim(), user=$('user').value.trim(), pass=$('pass').value;
+  if(!host || !user || !pass){ setConn('Enter host, username and password','bad'); return; }
+  try{
+    if($('remember').checked) localStorage.setItem(KEY, JSON.stringify({host,user,pass}));
+    else localStorage.removeItem(KEY);
+  }catch(err){}
+  connect(host,user,pass);
+});
+
+showMode();
+let saved=null;
+try{ saved=JSON.parse(localStorage.getItem(KEY)||'null'); }catch(e){}
+if(saved && saved.host && saved.user && saved.pass){
+  $('host').value=saved.host; $('user').value=saved.user; $('pass').value=saved.pass; $('remember').checked=true;
+  if (window.mqtt) connect(saved.host,saved.user,saved.pass);
+} else { $('setup').open=true; }
+if(!window.mqtt) setConn('Could not load the MQTT library - check the internet connection','bad');
+}
+</script>
+</body>
+</html>
